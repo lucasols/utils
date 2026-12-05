@@ -45,8 +45,10 @@ function isUnderfilled(container: HTMLElement): boolean {
  * Calls `loadMore` when the container is scrolled near its end, or when the
  * loaded content doesn't fill the container yet. The fill check runs again
  * whenever the container or its children change size, or children are added or
- * removed, so content that changes without filling the container keeps
- * loading.
+ * removed, so content that changes without filling the container keeps loading.
+ * Only the container's direct children are watched: render the items as direct
+ * children, or in a wrapper that grows with them (not one stretched to fill the
+ * container, e.g. with `min-height: 100%`).
  *
  * `loadMore` can be called again while a load is in flight, e.g. when a loading
  * row is added to a list that doesn't fill the container: ignore those calls,
@@ -136,12 +138,16 @@ export function useInfiniteLoading({
       return;
     }
 
-    function checkFill(element: HTMLElement) {
+    // `childrenChanged` skips the size comparison: a loading row replaced by a
+    // page of the same height keeps every measurement but still needs a check
+    function checkFill(element: HTMLElement, childrenChanged: boolean) {
       if (!canLoadMore()) return;
 
       const size = measureContent(element);
 
-      if (shallowEqual(size, lastCheckedSize.current)) return;
+      if (!childrenChanged && shallowEqual(size, lastCheckedSize.current)) {
+        return;
+      }
 
       lastCheckedSize.current = size;
 
@@ -153,7 +159,7 @@ export function useInfiniteLoading({
     const childBox: ResizeObserverOptions = { box: 'border-box' };
 
     const resizeObserver = new ResizeObserver(() => {
-      checkFill(container);
+      checkFill(container, false);
     });
 
     resizeObserver.observe(container);
@@ -177,7 +183,7 @@ export function useInfiniteLoading({
       }
 
       // a removed child is not observed anymore, so its removal is checked here
-      checkFill(container);
+      checkFill(container, true);
     });
 
     mutationObserver.observe(container, { childList: true });
