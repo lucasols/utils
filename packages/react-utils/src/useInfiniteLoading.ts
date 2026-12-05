@@ -9,16 +9,14 @@ import {
 import { useLatestCb } from './useLatestValue';
 import { useOnChange } from './useOnChange';
 
-type ContentSize = { viewHeight: number; childrenHeight: number };
-
-function measureContent(container: HTMLElement): ContentSize {
+function measureChildrenHeight(container: HTMLElement): number {
   let childrenHeight = 0;
 
   for (const child of container.children) {
     if (child instanceof HTMLElement) childrenHeight += child.offsetHeight;
   }
 
-  return { viewHeight: container.clientHeight, childrenHeight };
+  return childrenHeight;
 }
 
 function isUnderfilled(container: HTMLElement): boolean {
@@ -27,22 +25,17 @@ function isUnderfilled(container: HTMLElement): boolean {
 
   if (!contentHeight || !viewHeight) return false;
 
-  if (contentHeight > viewHeight) return false;
-
-  if (process.env.NODE_ENV === 'development') {
-    console.warn(
-      'useInfiniteLoading: content is smaller than container height and hasMore is true, which will trigger unoptimized refetching, prefer increasing the load size to prevent this',
-    );
-  }
-
-  return true;
+  return contentHeight <= viewHeight;
 }
 
 /**
  * Calls `loadMore` when the container is scrolled near its end, or when the
  * loaded content doesn't fill the container yet. The fill check runs again
  * whenever the container or its children change size, or children are added or
- * removed, so content that grows without filling the container keeps loading.
+ * removed: it loads more when the container stops being filled, or when the
+ * content grew since the last load and still doesn't fill it. Content that
+ * changes without growing, like a loading row swapped for an error row, does
+ * not load again.
  *
  * `containerRef` can be a ref or the element itself. A ref is read again after
  * every commit of the component that uses the hook, pass the element (e.g. from
@@ -68,9 +61,24 @@ export function useInfiniteLoading({
   // a new loadMore must not attach the listener again, it would cancel a
   // pending throttled scroll check
   const latestLoadMore = useLatestCb(loadMore);
-  // the content size of the last fill check, a resize notification that
-  // reports the same size must not load again
-  const lastCheckedSize = useRef<ContentSize | null>(null);
+  // the children height when the last fill check loaded more, or null when
+  // the content filled the container
+  const heightAtUnderfilledLoad = useRef<number | null>(null);
+  const warnedUnderfilled = useRef(false);
+  // read the props committed last, observers can notify before the effect
+  // that disconnects them is cleaned up
+  const canLoadMore = useLatestCb(() => !disable && isLoaded && hasMore);
+
+  const loadMoreToFill = useLatestCb(() => {
+    if (process.env.NODE_ENV === 'development' && !warnedUnderfilled.current) {
+      warnedUnderfilled.current = true;
+      console.warn(
+        'useInfiniteLoading: content is smaller than container height and hasMore is true, which will trigger unoptimized refetching, prefer increasing the load size to prevent this',
+      );
+    }
+
+    latestLoadMore();
+  });
 
   useOnChange(
     [isLoaded, hasMore, containerElement, disable],
@@ -87,9 +95,13 @@ export function useInfiniteLoading({
 
       if (!hasMore) return;
 
-      lastCheckedSize.current = measureContent(element);
+      if (!isUnderfilled(element)) {
+        heightAtUnderfilledLoad.current = null;
+        return;
+      }
 
-      if (isUnderfilled(element)) latestLoadMore();
+      heightAtUnderfilledLoad.current = measureChildrenHeight(element);
+      loadMoreToFill();
     },
     // compare the container element by identity, deepEqual would walk its props
     { callOnMount: true, equalityFn: shallowEqual },
@@ -111,28 +123,43 @@ export function useInfiniteLoading({
       return;
     }
 
-    function checkIfContentChanged(element: HTMLElement) {
-      const size = measureContent(element);
+    function checkFill(element: HTMLElement) {
+      if (!canLoadMore()) return;
 
-      if (shallowEqual(size, lastCheckedSize.current)) return;
+      if (!isUnderfilled(element)) {
+        heightAtUnderfilledLoad.current = null;
+        return;
+      }
 
-      lastCheckedSize.current = size;
+      const childrenHeight = measureChildrenHeight(element);
+      const lastLoadHeight = heightAtUnderfilledLoad.current;
 
-      if (isUnderfilled(element)) latestLoadMore();
+      // already underfilled at the last load: load again only for new content,
+      // so a loading or error row that comes and goes doesn't load in a loop
+      if (lastLoadHeight !== null && childrenHeight <= lastLoadHeight) return;
+
+      heightAtUnderfilledLoad.current = childrenHeight;
+      loadMoreToFill();
     }
 
+    // the border box also catches a child's padding or border changing, which
+    // `offsetHeight` measures
+    const childBox: ResizeObserverOptions = { box: 'border-box' };
+
     const resizeObserver = new ResizeObserver(() => {
-      checkIfContentChanged(container);
+      checkFill(container);
     });
 
     resizeObserver.observe(container);
 
-    for (const child of container.children) resizeObserver.observe(child);
+    for (const child of container.children) {
+      resizeObserver.observe(child, childBox);
+    }
 
     const mutationObserver = new MutationObserver((records) => {
       for (const record of records) {
         for (const node of record.addedNodes) {
-          if (node instanceof Element) resizeObserver.observe(node);
+          if (node instanceof Element) resizeObserver.observe(node, childBox);
         }
 
         for (const node of record.removedNodes) {
@@ -141,7 +168,7 @@ export function useInfiniteLoading({
       }
 
       // a removed child is not observed anymore, so its removal is checked here
-      checkIfContentChanged(container);
+      checkFill(container);
     });
 
     mutationObserver.observe(container, { childList: true });
@@ -151,12 +178,13 @@ export function useInfiniteLoading({
       mutationObserver.disconnect();
     };
   }, [
+    canLoadMore,
     containerElement,
     containerRef,
     disable,
     hasMore,
     isLoaded,
-    latestLoadMore,
+    loadMoreToFill,
   ]);
 
   useEffect(() => {

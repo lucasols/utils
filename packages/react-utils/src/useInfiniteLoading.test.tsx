@@ -1,5 +1,5 @@
 import { act, render, renderHook } from '@testing-library/react';
-import { useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import {
   afterEach,
   assert,
@@ -357,7 +357,7 @@ test('measures only the attached container when a ref moves as loading ends', ()
 
 describe('re-checks the fill when the content changes', () => {
   const resizeCallbacks = new Set<() => void>();
-  const observed = new Set<Element>();
+  const observed = new Map<Element, string | undefined>();
 
   class FakeResizeObserver {
     callback: () => void;
@@ -367,8 +367,8 @@ describe('re-checks the fill when the content changes', () => {
       resizeCallbacks.add(callback);
     }
 
-    observe(element: Element) {
-      observed.add(element);
+    observe(element: Element, options?: { box?: string }) {
+      observed.set(element, options?.box);
     }
 
     unobserve(element: Element) {
@@ -421,9 +421,11 @@ describe('re-checks the fill when the content changes', () => {
   function createContainerWithContent(contentHeights: number[]) {
     const element = document.createElement('div');
     const viewHeight = 100;
+    let laidOutHeight: number | null = null;
     Object.defineProperty(element, 'clientHeight', { value: viewHeight });
     Object.defineProperty(element, 'scrollHeight', {
       get: () => {
+        if (laidOutHeight !== null) return Math.max(laidOutHeight, viewHeight);
         let total = 0;
         for (const child of element.children) {
           if (child instanceof HTMLElement) total += child.offsetHeight;
@@ -437,7 +439,14 @@ describe('re-checks the fill when the content changes', () => {
       return child;
     });
     document.body.appendChild(element);
-    return { container: element, children };
+    return {
+      container: element,
+      children,
+      // lays the children out in a layout other than a single column
+      setLaidOutHeight: (height: number) => {
+        laidOutHeight = height;
+      },
+    };
   }
 
   function renderInfiniteLoading(container: HTMLElement, loadMore: () => void) {
@@ -500,7 +509,7 @@ describe('re-checks the fill when the content changes', () => {
     container.appendChild(added.element);
     await flushMutations();
 
-    expect(observed.has(added.element)).toBe(true);
+    expect(observed.get(added.element)).toBe('border-box');
     expect(loadMore).toHaveBeenCalledTimes(2);
 
     // the first notification for the added child reports the size already checked
@@ -508,12 +517,12 @@ describe('re-checks the fill when the content changes', () => {
     expect(loadMore).toHaveBeenCalledTimes(2);
   });
 
-  test('loads more when a removed child leaves the content smaller', async () => {
-    const { container, children } = createContainerWithContent([20, 20]);
+  test('loads more when removing children stops the content filling the container', async () => {
+    const { container, children } = createContainerWithContent([60, 60]);
     const loadMore = vi.fn();
 
     renderInfiniteLoading(container, loadMore);
-    expect(loadMore).toHaveBeenCalledTimes(1);
+    expect(loadMore).not.toHaveBeenCalled();
 
     const removed = children[1]?.element;
     assert(removed);
@@ -521,7 +530,90 @@ describe('re-checks the fill when the content changes', () => {
     await flushMutations();
 
     expect(observed.has(removed)).toBe(false);
-    expect(loadMore).toHaveBeenCalledTimes(2);
+    expect(loadMore).toHaveBeenCalledTimes(1);
+  });
+
+  test('does not load again when the content shrinks while underfilled', async () => {
+    const { container, children } = createContainerWithContent([20, 20]);
+    const loadMore = vi.fn();
+
+    renderInfiniteLoading(container, loadMore);
+    expect(loadMore).toHaveBeenCalledTimes(1);
+
+    children[1]?.element.remove();
+    await flushMutations();
+
+    expect(loadMore).toHaveBeenCalledTimes(1);
+  });
+
+  test('does not load in a loop when a loading row and an error row alternate', async () => {
+    const { container } = createContainerWithContent([40]);
+    const loadMore = vi.fn();
+
+    renderInfiniteLoading(container, loadMore);
+    expect(loadMore).toHaveBeenCalledTimes(1);
+
+    let statusRow = createSizedElement(20).element;
+    container.appendChild(statusRow);
+    await flushMutations();
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const errorRow = createSizedElement(30).element;
+      statusRow.replaceWith(errorRow);
+      await flushMutations();
+
+      const loadingRow = createSizedElement(20).element;
+      errorRow.replaceWith(loadingRow);
+      await flushMutations();
+      statusRow = loadingRow;
+    }
+
+    expect(loadMore).toHaveBeenCalledTimes(3);
+  });
+
+  test('loads more when a reflow stops the content filling the container', () => {
+    const { container, setLaidOutHeight } = createContainerWithContent([
+      60, 60,
+    ]);
+    const loadMore = vi.fn();
+
+    renderInfiniteLoading(container, loadMore);
+    expect(loadMore).not.toHaveBeenCalled();
+
+    // the container gets wider and the two cards move to a single row
+    setLaidOutHeight(60);
+    triggerResize();
+
+    expect(loadMore).toHaveBeenCalledTimes(1);
+  });
+
+  test('does not load from a notification delivered after loading ends', () => {
+    const { container, children } = createContainerWithContent([40]);
+    const loadMore = vi.fn();
+
+    const { rerender } = renderHook(
+      ({ hasMore }) => {
+        useInfiniteLoading({
+          containerRef: container,
+          loadMore,
+          hasMore,
+          isLoaded: true,
+        });
+        // a notification for the last page, delivered after the commit and
+        // before the observers are disconnected
+        useLayoutEffect(() => {
+          if (hasMore) return;
+          children[0]?.setHeight(70);
+          triggerResize();
+        }, [hasMore]);
+      },
+      { initialProps: { hasMore: true } },
+    );
+    expect(loadMore).toHaveBeenCalledTimes(1);
+
+    rerender({ hasMore: false });
+
+    expect(loadMore).toHaveBeenCalledTimes(1);
   });
 
   test('stops observing when there is nothing more to load', async () => {
