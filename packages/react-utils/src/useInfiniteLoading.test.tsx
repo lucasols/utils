@@ -1,5 +1,5 @@
 import { act, render, renderHook } from '@testing-library/react';
-import { useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import {
   afterEach,
   assert,
@@ -127,6 +127,40 @@ test('respects the trigger margin', () => {
 
   scrollTo(container, 800);
   expect(loadMore).toHaveBeenCalledTimes(1);
+});
+
+test('loads more on mount when the content overflows by less than the trigger margin', () => {
+  const container = createContainer({ scrollHeight: 150, clientHeight: 100 });
+  const loadMore = vi.fn();
+
+  renderHook(() =>
+    useInfiniteLoading({
+      containerRef: container,
+      loadMore,
+      hasMore: true,
+      isLoaded: true,
+      triggerMargin: 100,
+    }),
+  );
+
+  expect(loadMore).toHaveBeenCalledTimes(1);
+});
+
+test('does not load more on mount when the content overflows past the trigger margin', () => {
+  const container = createContainer({ scrollHeight: 250, clientHeight: 100 });
+  const loadMore = vi.fn();
+
+  renderHook(() =>
+    useInfiniteLoading({
+      containerRef: container,
+      loadMore,
+      hasMore: true,
+      isLoaded: true,
+      triggerMargin: 100,
+    }),
+  );
+
+  expect(loadMore).not.toHaveBeenCalled();
 });
 
 test('does not load more when there is nothing more, it is loading or disabled', () => {
@@ -357,7 +391,7 @@ test('measures only the attached container when a ref moves as loading ends', ()
 
 describe('re-checks the fill when the content changes', () => {
   const resizeCallbacks = new Set<() => void>();
-  const observed = new Set<Element>();
+  const observed = new Map<Element, string | undefined>();
 
   class FakeResizeObserver {
     callback: () => void;
@@ -367,8 +401,8 @@ describe('re-checks the fill when the content changes', () => {
       resizeCallbacks.add(callback);
     }
 
-    observe(element: Element) {
-      observed.add(element);
+    observe(element: Element, options?: { box?: string }) {
+      observed.set(element, options?.box);
     }
 
     unobserve(element: Element) {
@@ -385,19 +419,74 @@ describe('re-checks the fill when the content changes', () => {
     for (const callback of resizeCallbacks) callback();
   }
 
-  // happy-dom delivers mutation records with its own timer, fake timers don't
-  // flush it
-  function flushMutations() {
-    return new Promise((resolve) => {
-      setTimeout(resolve, 0);
+  type FakeMutationRecord = {
+    target: Node;
+    addedNodes: Node[];
+    removedNodes: Node[];
+  };
+
+  const mutationCallbacks = new Map<
+    object,
+    {
+      target: Node;
+      subtree: boolean;
+      callback: (records: FakeMutationRecord[]) => void;
+    }
+  >();
+
+  // happy-dom delivers mutation records with a timer that can fire after the
+  // test awaits it, so records are delivered by `mutate` like a browser would
+  class FakeMutationObserver {
+    callback: (records: FakeMutationRecord[]) => void;
+
+    constructor(callback: (records: FakeMutationRecord[]) => void) {
+      this.callback = callback;
+    }
+
+    observe(target: Node, options?: { subtree?: boolean }) {
+      mutationCallbacks.set(this, {
+        target,
+        subtree: options?.subtree ?? false,
+        callback: this.callback,
+      });
+    }
+
+    disconnect() {
+      mutationCallbacks.delete(this);
+    }
+  }
+
+  function deliverMutation(
+    target: Node,
+    record: { addedNodes: Node[]; removedNodes: Node[] },
+  ) {
+    for (const observer of [...mutationCallbacks.values()]) {
+      const isObserved =
+        observer.target === target
+        || (observer.subtree && observer.target.contains(target));
+
+      if (isObserved) observer.callback([{ target, ...record }]);
+    }
+  }
+
+  // `parent` is the element whose children `change` adds or removes
+  function mutate(parent: Element, change: () => void) {
+    const before = [...parent.children];
+    change();
+    const after = [...parent.children];
+
+    deliverMutation(parent, {
+      addedNodes: after.filter((child) => !before.includes(child)),
+      removedNodes: before.filter((child) => !after.includes(child)),
     });
   }
 
   beforeEach(() => {
-    vi.useRealTimers();
     resizeCallbacks.clear();
     observed.clear();
+    mutationCallbacks.clear();
     vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+    vi.stubGlobal('MutationObserver', FakeMutationObserver);
   });
 
   afterEach(() => {
@@ -421,12 +510,17 @@ describe('re-checks the fill when the content changes', () => {
   function createContainerWithContent(contentHeights: number[]) {
     const element = document.createElement('div');
     const viewHeight = 100;
+    let laidOutHeight: number | null = null;
     Object.defineProperty(element, 'clientHeight', { value: viewHeight });
     Object.defineProperty(element, 'scrollHeight', {
       get: () => {
+        if (laidOutHeight !== null) return Math.max(laidOutHeight, viewHeight);
         let total = 0;
         for (const child of element.children) {
-          if (child instanceof HTMLElement) total += child.offsetHeight;
+          total +=
+            child instanceof HTMLElement
+              ? child.offsetHeight
+              : child.getBoundingClientRect().height;
         }
         return Math.max(total, viewHeight);
       },
@@ -437,7 +531,14 @@ describe('re-checks the fill when the content changes', () => {
       return child;
     });
     document.body.appendChild(element);
-    return { container: element, children };
+    return {
+      container: element,
+      children,
+      // lays the children out in a layout other than a single column
+      setLaidOutHeight: (height: number) => {
+        laidOutHeight = height;
+      },
+    };
   }
 
   function renderInfiniteLoading(container: HTMLElement, loadMore: () => void) {
@@ -489,7 +590,7 @@ describe('re-checks the fill when the content changes', () => {
     expect(loadMore).toHaveBeenCalledTimes(1);
   });
 
-  test('loads more when children are added without filling the container', async () => {
+  test('loads more when children are added without filling the container', () => {
     const { container } = createContainerWithContent([20, 20]);
     const loadMore = vi.fn();
 
@@ -497,10 +598,9 @@ describe('re-checks the fill when the content changes', () => {
     expect(loadMore).toHaveBeenCalledTimes(1);
 
     const added = createSizedElement(20);
-    container.appendChild(added.element);
-    await flushMutations();
+    mutate(container, () => container.appendChild(added.element));
 
-    expect(observed.has(added.element)).toBe(true);
+    expect(observed.get(added.element)).toBe('border-box');
     expect(loadMore).toHaveBeenCalledTimes(2);
 
     // the first notification for the added child reports the size already checked
@@ -508,23 +608,195 @@ describe('re-checks the fill when the content changes', () => {
     expect(loadMore).toHaveBeenCalledTimes(2);
   });
 
-  test('loads more when a removed child leaves the content smaller', async () => {
-    const { container, children } = createContainerWithContent([20, 20]);
+  test('loads more when removing children stops the content filling the container', () => {
+    const { container, children } = createContainerWithContent([60, 60]);
+    const loadMore = vi.fn();
+
+    renderInfiniteLoading(container, loadMore);
+    expect(loadMore).not.toHaveBeenCalled();
+
+    const removed = children[1]?.element;
+    assert(removed);
+    mutate(container, () => removed.remove());
+
+    expect(observed.has(removed)).toBe(false);
+    expect(loadMore).toHaveBeenCalledTimes(1);
+  });
+
+  test('loads more when the list is replaced by a shorter one that does not fill the container', () => {
+    const { container } = createContainerWithContent([30, 30, 30]);
     const loadMore = vi.fn();
 
     renderInfiniteLoading(container, loadMore);
     expect(loadMore).toHaveBeenCalledTimes(1);
 
-    const removed = children[1]?.element;
-    assert(removed);
-    removed.remove();
-    await flushMutations();
+    // e.g. a filter served from the cache
+    mutate(container, () =>
+      container.replaceChildren(createSizedElement(30).element),
+    );
 
-    expect(observed.has(removed)).toBe(false);
     expect(loadMore).toHaveBeenCalledTimes(2);
   });
 
-  test('stops observing when there is nothing more to load', async () => {
+  test('keeps loading when a loading row is replaced by a shorter page', () => {
+    const { container } = createContainerWithContent([40]);
+    const loadMore = vi.fn();
+
+    renderInfiniteLoading(container, loadMore);
+    expect(loadMore).toHaveBeenCalledTimes(1);
+
+    const loadingRow = createSizedElement(40).element;
+    mutate(container, () => container.appendChild(loadingRow));
+    expect(loadMore).toHaveBeenCalledTimes(2);
+
+    mutate(container, () =>
+      loadingRow.replaceWith(createSizedElement(20).element),
+    );
+
+    expect(loadMore).toHaveBeenCalledTimes(3);
+  });
+
+  test('keeps loading when a loading row is replaced by a page of the same height', () => {
+    const { container } = createContainerWithContent([40]);
+    const loadMore = vi.fn();
+
+    renderInfiniteLoading(container, loadMore);
+    expect(loadMore).toHaveBeenCalledTimes(1);
+
+    const loadingRow = createSizedElement(40).element;
+    mutate(container, () => container.appendChild(loadingRow));
+    expect(loadMore).toHaveBeenCalledTimes(2);
+
+    const page = createSizedElement(40).element;
+    mutate(container, () => loadingRow.replaceWith(page));
+    expect(loadMore).toHaveBeenCalledTimes(3);
+
+    // the first notification for the new page reports the size already checked
+    triggerResize();
+    expect(loadMore).toHaveBeenCalledTimes(3);
+  });
+
+  test('loads more when one child grows as much as another shrinks', () => {
+    const { container, children } = createContainerWithContent([40, 40]);
+    const loadMore = vi.fn();
+
+    renderInfiniteLoading(container, loadMore);
+    expect(loadMore).toHaveBeenCalledTimes(1);
+
+    // the items wrapper grows with a new page while the footer shrinks
+    children[0]?.setHeight(70);
+    children[1]?.setHeight(10);
+    triggerResize();
+
+    expect(loadMore).toHaveBeenCalledTimes(2);
+  });
+
+  test('loads more when an svg child grows without filling the container', () => {
+    const { container } = createContainerWithContent([40]);
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    let svgHeight = 20;
+    Object.defineProperty(svg, 'getBoundingClientRect', {
+      value: () => new DOMRect(0, 0, 100, svgHeight),
+    });
+    container.appendChild(svg);
+    const loadMore = vi.fn();
+
+    renderInfiniteLoading(container, loadMore);
+    expect(loadMore).toHaveBeenCalledTimes(1);
+
+    svgHeight = 50;
+    triggerResize();
+
+    expect(loadMore).toHaveBeenCalledTimes(2);
+  });
+
+  test('loads more when items are added inside a wrapper stretched to fill the container', () => {
+    // a wrapper with `min-height: 100%` keeps the container height while the
+    // items inside it are shorter
+    const { container } = createContainerWithContent([100]);
+    const wrapper = container.firstElementChild;
+    assert(wrapper);
+    const loadMore = vi.fn();
+
+    renderInfiniteLoading(container, loadMore);
+    expect(loadMore).toHaveBeenCalledTimes(1);
+
+    mutate(wrapper, () => wrapper.appendChild(createSizedElement(20).element));
+
+    expect(observed.size).toBe(2);
+    expect(loadMore).toHaveBeenCalledTimes(2);
+  });
+
+  test('keeps observing a child that is removed and added back in one mutation', () => {
+    const { container, children } = createContainerWithContent([40]);
+    const loadMore = vi.fn();
+
+    renderInfiniteLoading(container, loadMore);
+    expect(loadMore).toHaveBeenCalledTimes(1);
+
+    const kept = children[0];
+    assert(kept);
+
+    // `replaceChildren` with a current child can report it in both lists
+    container.replaceChildren(kept.element);
+    deliverMutation(container, {
+      addedNodes: [kept.element],
+      removedNodes: [kept.element],
+    });
+    expect(observed.has(kept.element)).toBe(true);
+    const callsBeforeResize = loadMore.mock.calls.length;
+
+    kept.setHeight(70);
+    triggerResize();
+    expect(loadMore).toHaveBeenCalledTimes(callsBeforeResize + 1);
+  });
+
+  test('loads more when a reflow stops the content filling the container', () => {
+    const { container, setLaidOutHeight } = createContainerWithContent([
+      60, 60,
+    ]);
+    const loadMore = vi.fn();
+
+    renderInfiniteLoading(container, loadMore);
+    expect(loadMore).not.toHaveBeenCalled();
+
+    // the container gets wider and the two cards move to a single row
+    setLaidOutHeight(60);
+    triggerResize();
+
+    expect(loadMore).toHaveBeenCalledTimes(1);
+  });
+
+  test('does not load from a notification delivered after loading ends', () => {
+    const { container, children } = createContainerWithContent([40]);
+    const loadMore = vi.fn();
+
+    const { rerender } = renderHook(
+      ({ hasMore }) => {
+        useInfiniteLoading({
+          containerRef: container,
+          loadMore,
+          hasMore,
+          isLoaded: true,
+        });
+        // a notification for the last page, delivered after the commit and
+        // before the observers are disconnected
+        useLayoutEffect(() => {
+          if (hasMore) return;
+          children[0]?.setHeight(70);
+          triggerResize();
+        }, [hasMore]);
+      },
+      { initialProps: { hasMore: true } },
+    );
+    expect(loadMore).toHaveBeenCalledTimes(1);
+
+    rerender({ hasMore: false });
+
+    expect(loadMore).toHaveBeenCalledTimes(1);
+  });
+
+  test('stops observing when there is nothing more to load', () => {
     const { container, children } = createContainerWithContent([40]);
     const loadMore = vi.fn();
 
@@ -533,10 +805,12 @@ describe('re-checks the fill when the content changes', () => {
 
     children[0]?.setHeight(70);
     triggerResize();
-    container.appendChild(createSizedElement(20).element);
-    await flushMutations();
+    mutate(container, () =>
+      container.appendChild(createSizedElement(20).element),
+    );
 
     expect(resizeCallbacks.size).toBe(0);
+    expect(mutationCallbacks.size).toBe(0);
     expect(loadMore).toHaveBeenCalledTimes(1);
   });
 });
