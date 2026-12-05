@@ -48,11 +48,11 @@ by a child component without this one re-rendering.
 
 ###### measureOnly?
 
-`"width"` \| `"height"`
+`"height"` \| `"width"`
 
 ###### useContentRect?
 
-`boolean` \| `"width"` \| `"height"`
+`boolean` \| `"height"` \| `"width"`
 
 #### Returns
 
