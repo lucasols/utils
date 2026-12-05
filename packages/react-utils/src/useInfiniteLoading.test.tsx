@@ -385,11 +385,19 @@ describe('re-checks the fill when the content changes', () => {
     for (const callback of resizeCallbacks) callback();
   }
 
-  type FakeMutationRecord = { addedNodes: Node[]; removedNodes: Node[] };
+  type FakeMutationRecord = {
+    target: Node;
+    addedNodes: Node[];
+    removedNodes: Node[];
+  };
 
   const mutationCallbacks = new Map<
     object,
-    { target: Node; callback: (records: FakeMutationRecord[]) => void }
+    {
+      target: Node;
+      subtree: boolean;
+      callback: (records: FakeMutationRecord[]) => void;
+    }
   >();
 
   // happy-dom delivers mutation records with a timer that can fire after the
@@ -401,8 +409,12 @@ describe('re-checks the fill when the content changes', () => {
       this.callback = callback;
     }
 
-    observe(target: Node) {
-      mutationCallbacks.set(this, { target, callback: this.callback });
+    observe(target: Node, options?: { subtree?: boolean }) {
+      mutationCallbacks.set(this, {
+        target,
+        subtree: options?.subtree ?? false,
+        callback: this.callback,
+      });
     }
 
     disconnect() {
@@ -410,18 +422,26 @@ describe('re-checks the fill when the content changes', () => {
     }
   }
 
-  function deliverMutation(target: Node, record: FakeMutationRecord) {
+  function deliverMutation(
+    target: Node,
+    record: { addedNodes: Node[]; removedNodes: Node[] },
+  ) {
     for (const observer of [...mutationCallbacks.values()]) {
-      if (observer.target === target) observer.callback([record]);
+      const isObserved =
+        observer.target === target
+        || (observer.subtree && observer.target.contains(target));
+
+      if (isObserved) observer.callback([{ target, ...record }]);
     }
   }
 
-  function mutate(container: HTMLElement, change: () => void) {
-    const before = [...container.children];
+  // `parent` is the element whose children `change` adds or removes
+  function mutate(parent: Element, change: () => void) {
+    const before = [...parent.children];
     change();
-    const after = [...container.children];
+    const after = [...parent.children];
 
-    deliverMutation(container, {
+    deliverMutation(parent, {
       addedNodes: after.filter((child) => !before.includes(child)),
       removedNodes: before.filter((child) => !after.includes(child)),
     });
@@ -463,7 +483,10 @@ describe('re-checks the fill when the content changes', () => {
         if (laidOutHeight !== null) return Math.max(laidOutHeight, viewHeight);
         let total = 0;
         for (const child of element.children) {
-          if (child instanceof HTMLElement) total += child.offsetHeight;
+          total +=
+            child instanceof HTMLElement
+              ? child.offsetHeight
+              : child.getBoundingClientRect().height;
         }
         return Math.max(total, viewHeight);
       },
@@ -617,6 +640,57 @@ describe('re-checks the fill when the content changes', () => {
     // the first notification for the new page reports the size already checked
     triggerResize();
     expect(loadMore).toHaveBeenCalledTimes(3);
+  });
+
+  test('loads more when one child grows as much as another shrinks', () => {
+    const { container, children } = createContainerWithContent([40, 40]);
+    const loadMore = vi.fn();
+
+    renderInfiniteLoading(container, loadMore);
+    expect(loadMore).toHaveBeenCalledTimes(1);
+
+    // the items wrapper grows with a new page while the footer shrinks
+    children[0]?.setHeight(70);
+    children[1]?.setHeight(10);
+    triggerResize();
+
+    expect(loadMore).toHaveBeenCalledTimes(2);
+  });
+
+  test('loads more when an svg child grows without filling the container', () => {
+    const { container } = createContainerWithContent([40]);
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    let svgHeight = 20;
+    Object.defineProperty(svg, 'getBoundingClientRect', {
+      value: () => new DOMRect(0, 0, 100, svgHeight),
+    });
+    container.appendChild(svg);
+    const loadMore = vi.fn();
+
+    renderInfiniteLoading(container, loadMore);
+    expect(loadMore).toHaveBeenCalledTimes(1);
+
+    svgHeight = 50;
+    triggerResize();
+
+    expect(loadMore).toHaveBeenCalledTimes(2);
+  });
+
+  test('loads more when items are added inside a wrapper stretched to fill the container', () => {
+    // a wrapper with `min-height: 100%` keeps the container height while the
+    // items inside it are shorter
+    const { container } = createContainerWithContent([100]);
+    const wrapper = container.firstElementChild;
+    assert(wrapper);
+    const loadMore = vi.fn();
+
+    renderInfiniteLoading(container, loadMore);
+    expect(loadMore).toHaveBeenCalledTimes(1);
+
+    mutate(wrapper, () => wrapper.appendChild(createSizedElement(20).element));
+
+    expect(observed.size).toBe(2);
+    expect(loadMore).toHaveBeenCalledTimes(2);
   });
 
   test('keeps observing a child that is removed and added back in one mutation', () => {

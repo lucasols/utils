@@ -9,28 +9,7 @@ import {
 import { useLatestCb } from './useLatestValue';
 import { useOnChange } from './useOnChange';
 
-type ContentSize = {
-  viewHeight: number;
-  scrollHeight: number;
-  childrenHeight: number;
-};
-
-// `scrollHeight` catches a reflow that keeps the children's heights, like
-// cards moving to fewer rows, and the children's heights catch content growing
-// or shrinking while it's shorter than the container
-function measureContent(container: HTMLElement): ContentSize {
-  let childrenHeight = 0;
-
-  for (const child of container.children) {
-    if (child instanceof HTMLElement) childrenHeight += child.offsetHeight;
-  }
-
-  return {
-    viewHeight: container.clientHeight,
-    scrollHeight: container.scrollHeight,
-    childrenHeight,
-  };
-}
+type ContentSize = { viewHeight: number; childHeights: number[] };
 
 function isUnderfilled(container: HTMLElement): boolean {
   const contentHeight = container.scrollHeight;
@@ -41,14 +20,40 @@ function isUnderfilled(container: HTMLElement): boolean {
   return contentHeight <= viewHeight;
 }
 
+// the height of each child, not their sum, so a child growing while another
+// shrinks by the same amount is still a change
+function measureContent(container: HTMLElement): ContentSize {
+  const childHeights: number[] = [];
+
+  for (const child of container.children) {
+    childHeights.push(
+      child instanceof HTMLElement
+        ? child.offsetHeight
+        : child.getBoundingClientRect().height,
+    );
+  }
+
+  return { viewHeight: container.clientHeight, childHeights };
+}
+
+function isSameSize(a: ContentSize, b: ContentSize | null): boolean {
+  if (!b) return false;
+
+  if (a.viewHeight !== b.viewHeight) return false;
+
+  if (a.childHeights.length !== b.childHeights.length) return false;
+
+  return a.childHeights.every(
+    (height, index) => height === b.childHeights[index],
+  );
+}
+
 /**
  * Calls `loadMore` when the container is scrolled near its end, or when the
  * loaded content doesn't fill the container yet. The fill check runs again
- * whenever the container or its children change size, or children are added or
- * removed, so content that changes without filling the container keeps loading.
- * Only the container's direct children are watched: render the items as direct
- * children, or in a wrapper that grows with them (not one stretched to fill the
- * container, e.g. with `min-height: 100%`).
+ * whenever the container or its direct children change size, or elements are
+ * added or removed anywhere inside the container, so content that changes
+ * without filling the container keeps loading.
  *
  * `loadMore` can be called again while a load is in flight, e.g. when a loading
  * row is added to a list that doesn't fill the container: ignore those calls,
@@ -80,8 +85,8 @@ export function useInfiniteLoading({
   // a new loadMore must not attach the listener again, it would cancel a
   // pending throttled scroll check
   const latestLoadMore = useLatestCb(loadMore);
-  // the content size of the last fill check, a notification that reports the
-  // same size must not load again
+  // the content size of the last fill check that found the content underfilled,
+  // a notification that reports the same size must not load again
   const lastCheckedSize = useRef<ContentSize | null>(null);
   const warnedUnderfilled = useRef(false);
   // read the props committed last, observers can notify before the effect
@@ -114,9 +119,13 @@ export function useInfiniteLoading({
 
       if (!hasMore) return;
 
-      lastCheckedSize.current = measureContent(element);
+      if (!isUnderfilled(element)) {
+        lastCheckedSize.current = null;
+        return;
+      }
 
-      if (isUnderfilled(element)) loadMoreToFill();
+      lastCheckedSize.current = measureContent(element);
+      loadMoreToFill();
     },
     // compare the container element by identity, deepEqual would walk its props
     { callOnMount: true, equalityFn: shallowEqual },
@@ -143,15 +152,19 @@ export function useInfiniteLoading({
     function checkFill(element: HTMLElement, childrenChanged: boolean) {
       if (!canLoadMore()) return;
 
-      const size = measureContent(element);
-
-      if (!childrenChanged && shallowEqual(size, lastCheckedSize.current)) {
+      // a filled container loads from the scroll listener, and skipping the
+      // children walk keeps the check cheap for long lists
+      if (!isUnderfilled(element)) {
+        lastCheckedSize.current = null;
         return;
       }
 
-      lastCheckedSize.current = size;
+      const size = measureContent(element);
 
-      if (isUnderfilled(element)) loadMoreToFill();
+      if (!childrenChanged && isSameSize(size, lastCheckedSize.current)) return;
+
+      lastCheckedSize.current = size;
+      loadMoreToFill();
     }
 
     // the border box also catches a child's padding or border changing, which
@@ -170,6 +183,10 @@ export function useInfiniteLoading({
 
     const mutationObserver = new MutationObserver((records) => {
       for (const record of records) {
+        // only direct children are observed, nested changes are caught by the
+        // subtree mutations and the size of the child that contains them
+        if (record.target !== container) continue;
+
         for (const node of record.addedNodes) {
           if (node instanceof Element) resizeObserver.observe(node, childBox);
         }
@@ -182,11 +199,14 @@ export function useInfiniteLoading({
         }
       }
 
-      // a removed child is not observed anymore, so its removal is checked here
+      // removed elements are not observed anymore and nested ones never were,
+      // so the change is checked here, even if it kept every measured size
       checkFill(container, true);
     });
 
-    mutationObserver.observe(container, { childList: true });
+    // the subtree catches items added inside a wrapper stretched to fill the
+    // container, which doesn't change size while the content is shorter
+    mutationObserver.observe(container, { childList: true, subtree: true });
 
     return () => {
       resizeObserver.disconnect();
