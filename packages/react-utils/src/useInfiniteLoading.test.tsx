@@ -129,6 +129,40 @@ test('respects the trigger margin', () => {
   expect(loadMore).toHaveBeenCalledTimes(1);
 });
 
+test('loads more on mount when the content overflows by less than the trigger margin', () => {
+  const container = createContainer({ scrollHeight: 150, clientHeight: 100 });
+  const loadMore = vi.fn();
+
+  renderHook(() =>
+    useInfiniteLoading({
+      containerRef: container,
+      loadMore,
+      hasMore: true,
+      isLoaded: true,
+      triggerMargin: 100,
+    }),
+  );
+
+  expect(loadMore).toHaveBeenCalledTimes(1);
+});
+
+test('does not load more on mount when the content overflows past the trigger margin', () => {
+  const container = createContainer({ scrollHeight: 250, clientHeight: 100 });
+  const loadMore = vi.fn();
+
+  renderHook(() =>
+    useInfiniteLoading({
+      containerRef: container,
+      loadMore,
+      hasMore: true,
+      isLoaded: true,
+      triggerMargin: 100,
+    }),
+  );
+
+  expect(loadMore).not.toHaveBeenCalled();
+});
+
 test('does not load more when there is nothing more, it is loading or disabled', () => {
   const container = createContainer({ scrollHeight: 1000, clientHeight: 100 });
   const loadMore = vi.fn();

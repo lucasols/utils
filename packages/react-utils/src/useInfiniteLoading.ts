@@ -11,13 +11,15 @@ import { useOnChange } from './useOnChange';
 
 type ContentSize = { viewHeight: number; childHeights: number[] };
 
-function isUnderfilled(container: HTMLElement): boolean {
+// uses the same threshold as the scroll listener, content that overflows by
+// less than `triggerMargin` would load at any scroll position
+function isUnderfilled(container: HTMLElement, triggerMargin: number): boolean {
   const contentHeight = container.scrollHeight;
   const viewHeight = container.clientHeight;
 
   if (!contentHeight || !viewHeight) return false;
 
-  return contentHeight <= viewHeight;
+  return contentHeight - viewHeight < 2 + triggerMargin;
 }
 
 // the height of each child, not their sum, so a child growing while another
@@ -55,11 +57,12 @@ function isSameSize(a: ContentSize, b: ContentSize | null): boolean {
  * added or removed anywhere inside the container, so content that changes
  * without filling the container keeps loading.
  *
- * `loadMore` can be called again while a load is in flight, e.g. when a loading
- * row is added to a list that doesn't fill the container: ignore those calls,
- * or set `isLoaded` to false while loading. Set `hasMore` to false or `disable`
- * after a failed load, otherwise a list that doesn't fill the container retries
- * it.
+ * Set `isLoaded` to false while a load is in flight: the fill is checked again
+ * when it turns true, even if the load added nothing to the container. Keeping
+ * it true works only when every load changes the container's content (e.g. adds
+ * a loading row), and `loadMore` must then ignore the calls made while a load
+ * is in flight. Set `hasMore` to false or `disable` after a failed load,
+ * otherwise a list that doesn't fill the container retries it.
  *
  * `containerRef` can be a ref or the element itself. A ref is read again after
  * every commit of the component that uses the hook, pass the element (e.g. from
@@ -97,7 +100,7 @@ export function useInfiniteLoading({
     if (process.env.NODE_ENV === 'development' && !warnedUnderfilled.current) {
       warnedUnderfilled.current = true;
       console.warn(
-        'useInfiniteLoading: content is smaller than container height and hasMore is true, which will trigger unoptimized refetching, prefer increasing the load size to prevent this',
+        'useInfiniteLoading: content does not fill the container (plus triggerMargin) and hasMore is true, which will trigger unoptimized refetching, prefer increasing the load size to prevent this',
       );
     }
 
@@ -105,7 +108,7 @@ export function useInfiniteLoading({
   });
 
   useOnChange(
-    [isLoaded, hasMore, containerElement, disable],
+    [isLoaded, hasMore, containerElement, disable, triggerMargin],
     () => {
       if (disable) return;
 
@@ -119,7 +122,7 @@ export function useInfiniteLoading({
 
       if (!hasMore) return;
 
-      if (!isUnderfilled(element)) {
+      if (!isUnderfilled(element, triggerMargin)) {
         lastCheckedSize.current = null;
         return;
       }
@@ -154,7 +157,7 @@ export function useInfiniteLoading({
 
       // a filled container loads from the scroll listener, and skipping the
       // children walk keeps the check cheap for long lists
-      if (!isUnderfilled(element)) {
+      if (!isUnderfilled(element, triggerMargin)) {
         lastCheckedSize.current = null;
         return;
       }
@@ -220,6 +223,7 @@ export function useInfiniteLoading({
     hasMore,
     isLoaded,
     loadMoreToFill,
+    triggerMargin,
   ]);
 
   useEffect(() => {
