@@ -533,40 +533,34 @@ describe('re-checks the fill when the content changes', () => {
     expect(loadMore).toHaveBeenCalledTimes(1);
   });
 
-  test('does not load again when the content shrinks while underfilled', async () => {
-    const { container, children } = createContainerWithContent([20, 20]);
+  test('loads more when the list is replaced by a shorter one that does not fill the container', async () => {
+    const { container } = createContainerWithContent([30, 30, 30]);
     const loadMore = vi.fn();
 
     renderInfiniteLoading(container, loadMore);
     expect(loadMore).toHaveBeenCalledTimes(1);
 
-    children[1]?.element.remove();
+    // e.g. a filter served from the cache
+    container.replaceChildren(createSizedElement(30).element);
     await flushMutations();
 
-    expect(loadMore).toHaveBeenCalledTimes(1);
+    expect(loadMore).toHaveBeenCalledTimes(2);
   });
 
-  test('does not load in a loop when a loading row and an error row alternate', async () => {
+  test('keeps loading when a loading row is replaced by a shorter page', async () => {
     const { container } = createContainerWithContent([40]);
     const loadMore = vi.fn();
 
     renderInfiniteLoading(container, loadMore);
     expect(loadMore).toHaveBeenCalledTimes(1);
 
-    let statusRow = createSizedElement(20).element;
-    container.appendChild(statusRow);
+    const loadingRow = createSizedElement(40).element;
+    container.appendChild(loadingRow);
     await flushMutations();
+    expect(loadMore).toHaveBeenCalledTimes(2);
 
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const errorRow = createSizedElement(30).element;
-      statusRow.replaceWith(errorRow);
-      await flushMutations();
-
-      const loadingRow = createSizedElement(20).element;
-      errorRow.replaceWith(loadingRow);
-      await flushMutations();
-      statusRow = loadingRow;
-    }
+    loadingRow.replaceWith(createSizedElement(20).element);
+    await flushMutations();
 
     expect(loadMore).toHaveBeenCalledTimes(3);
   });

@@ -9,14 +9,27 @@ import {
 import { useLatestCb } from './useLatestValue';
 import { useOnChange } from './useOnChange';
 
-function measureChildrenHeight(container: HTMLElement): number {
+type ContentSize = {
+  viewHeight: number;
+  scrollHeight: number;
+  childrenHeight: number;
+};
+
+// `scrollHeight` catches a reflow that keeps the children's heights, like
+// cards moving to fewer rows, and the children's heights catch content growing
+// or shrinking while it's shorter than the container
+function measureContent(container: HTMLElement): ContentSize {
   let childrenHeight = 0;
 
   for (const child of container.children) {
     if (child instanceof HTMLElement) childrenHeight += child.offsetHeight;
   }
 
-  return childrenHeight;
+  return {
+    viewHeight: container.clientHeight,
+    scrollHeight: container.scrollHeight,
+    childrenHeight,
+  };
 }
 
 function isUnderfilled(container: HTMLElement): boolean {
@@ -32,10 +45,14 @@ function isUnderfilled(container: HTMLElement): boolean {
  * Calls `loadMore` when the container is scrolled near its end, or when the
  * loaded content doesn't fill the container yet. The fill check runs again
  * whenever the container or its children change size, or children are added or
- * removed: it loads more when the container stops being filled, or when the
- * content grew since the last load and still doesn't fill it. Content that
- * changes without growing, like a loading row swapped for an error row, does
- * not load again.
+ * removed, so content that changes without filling the container keeps
+ * loading.
+ *
+ * `loadMore` can be called again while a load is in flight, e.g. when a loading
+ * row is added to a list that doesn't fill the container: ignore those calls,
+ * or set `isLoaded` to false while loading. Set `hasMore` to false or `disable`
+ * after a failed load, otherwise a list that doesn't fill the container retries
+ * it.
  *
  * `containerRef` can be a ref or the element itself. A ref is read again after
  * every commit of the component that uses the hook, pass the element (e.g. from
@@ -61,9 +78,9 @@ export function useInfiniteLoading({
   // a new loadMore must not attach the listener again, it would cancel a
   // pending throttled scroll check
   const latestLoadMore = useLatestCb(loadMore);
-  // the children height when the last fill check loaded more, or null when
-  // the content filled the container
-  const heightAtUnderfilledLoad = useRef<number | null>(null);
+  // the content size of the last fill check, a notification that reports the
+  // same size must not load again
+  const lastCheckedSize = useRef<ContentSize | null>(null);
   const warnedUnderfilled = useRef(false);
   // read the props committed last, observers can notify before the effect
   // that disconnects them is cleaned up
@@ -95,13 +112,9 @@ export function useInfiniteLoading({
 
       if (!hasMore) return;
 
-      if (!isUnderfilled(element)) {
-        heightAtUnderfilledLoad.current = null;
-        return;
-      }
+      lastCheckedSize.current = measureContent(element);
 
-      heightAtUnderfilledLoad.current = measureChildrenHeight(element);
-      loadMoreToFill();
+      if (isUnderfilled(element)) loadMoreToFill();
     },
     // compare the container element by identity, deepEqual would walk its props
     { callOnMount: true, equalityFn: shallowEqual },
@@ -126,20 +139,13 @@ export function useInfiniteLoading({
     function checkFill(element: HTMLElement) {
       if (!canLoadMore()) return;
 
-      if (!isUnderfilled(element)) {
-        heightAtUnderfilledLoad.current = null;
-        return;
-      }
+      const size = measureContent(element);
 
-      const childrenHeight = measureChildrenHeight(element);
-      const lastLoadHeight = heightAtUnderfilledLoad.current;
+      if (shallowEqual(size, lastCheckedSize.current)) return;
 
-      // already underfilled at the last load: load again only for new content,
-      // so a loading or error row that comes and goes doesn't load in a loop
-      if (lastLoadHeight !== null && childrenHeight <= lastLoadHeight) return;
+      lastCheckedSize.current = size;
 
-      heightAtUnderfilledLoad.current = childrenHeight;
-      loadMoreToFill();
+      if (isUnderfilled(element)) loadMoreToFill();
     }
 
     // the border box also catches a child's padding or border changing, which
@@ -162,8 +168,11 @@ export function useInfiniteLoading({
           if (node instanceof Element) resizeObserver.observe(node, childBox);
         }
 
+        // a child moved within the container can be in both lists
         for (const node of record.removedNodes) {
-          if (node instanceof Element) resizeObserver.unobserve(node);
+          if (node instanceof Element && node.parentNode !== container) {
+            resizeObserver.unobserve(node);
+          }
         }
       }
 
